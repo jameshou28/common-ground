@@ -9,7 +9,6 @@ Click a spot on Earth and see how much the ground there looks like the Moon or M
 </div>
 
 
-
 ## What it does
 
 Astronauts and rovers get tested on Earth before they go, in places like Meteor Crater, Iceland and the Atacama. Those places get picked because they look and feel like the real thing. Common Ground tries to put a number on that.
@@ -20,6 +19,10 @@ Astronauts and rovers get tested on Earth before they go, in places like Meteor 
 - The score is split into the landscape (shape of the ground) and conditions (land cover, things like farmland or trees that a real test site wouldn't want).
 - Compare puts up to four blocks side by side with one shared camera, a slope chart and a table of measurements.
 - Each result exports as a field sheet PDF, a CSV of scores, or the full JSON.
+
+<div align="center">
+<h3><b>TO LAUNCH ML, CLICK: https://spaceapps-ypoe.onrender.com/health</h3></b>
+</div>
 
 ## How it works
 
