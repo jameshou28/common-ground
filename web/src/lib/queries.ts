@@ -1,7 +1,7 @@
 import { notifyManager, queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { type Alignment, alignBlock } from "./align";
-import { ApiError, bakedScore, cachedScore, fetchGrid, getTargets, library, ping, score } from "./api";
+import { ApiError, bakedScore, cachedScore, fetchGrid, fetchLibraryGrid, getTargets, ping, score } from "./api";
 import { env } from "./env";
 import { BLOCK_M, type Grid } from "./grid";
 
@@ -16,8 +16,12 @@ export function useTargets() {
 const scoreQuery = (tileId: string | null) =>
   queryOptions({
     queryKey: ["score", env.modelVersion, tileId],
-    // a suggested place comes from the site's own files, a block scored before from supabase, neither needs the api
-    queryFn: async ({ signal }) => (await bakedScore(tileId!, signal)) ?? (await cachedScore(tileId!, signal)) ?? score(tileId!, signal),
+    // check baked files and supabase in parallel, without letting a slow cache lookup hold up a baked hit
+    queryFn: async ({ signal }) => {
+      const cached = cachedScore(tileId!, signal);
+      const baked = await bakedScore(tileId!, signal);
+      return baked ?? (await cached) ?? score(tileId!, signal);
+    },
     enabled: !!tileId,
     retry: retryOnce,
   });
@@ -57,32 +61,47 @@ export function useTileScores(tileIds: string[]) {
   return useQueries({ queries: tileIds.map((id) => scoreQuery(id)) });
 }
 
-const libraryQuery = (index: number | null | undefined) =>
+const libraryGridQuery = (index: number | null | undefined) =>
   queryOptions({
-    queryKey: ["library", env.modelVersion, index],
-    queryFn: ({ signal }) => library(index!, signal),
+    queryKey: ["library-grid", env.modelVersion, index],
+    queryFn: ({ signal }) => fetchLibraryGrid(index!, signal),
     enabled: index != null,
     retry: retryOnce,
   });
 
 // the height grid of a matched moon or mars block as the model cut it, undefined until it has loaded
 export function useLibraryGrid(index: number | null | undefined): { data?: Grid; isError: boolean } {
-  const lib = useQuery(libraryQuery(index));
-  const padded = useGrid(lib.data?.grid_url);
+  const lib = useQuery(libraryGridQuery(index));
+  const padded = lib.data?.grid;
   const pad = lib.data?.pad_px ?? 0;
-  const data = useMemo(() => (padded.data && pad > 0 ? centre(padded.data, pad) : padded.data), [padded.data, pad]);
-  return { data, isError: lib.isError || padded.isError };
+  const data = useMemo(() => (padded && pad > 0 ? centre(padded, pad) : padded), [padded, pad]);
+  return { data, isError: lib.isError };
+}
+
+// share alignment work across components (ExploreShell and SiteResult both call this for the same block/match)
+const alignCache = new WeakMap<Grid, WeakMap<Grid, Map<number, Alignment>>>();
+
+function alignBlockCached(block: Grid, padded: Grid, pad: number): Alignment {
+  let byPadded = alignCache.get(block);
+  if (!byPadded) alignCache.set(block, (byPadded = new WeakMap()));
+  let byPad = byPadded.get(padded);
+  if (!byPad) byPadded.set(padded, (byPad = new Map()));
+  let hit = byPad.get(pad);
+  if (!hit) {
+    hit = alignBlock(block, padded, pad);
+    byPad.set(pad, hit);
+  }
+  return hit;
 }
 
 // the matched block lined up with the clicked one for display: read with 2 km of margin, then the best turn and shift
 // of that margin. until the earth grid is in, or with an api that sends no margin, it's the block as the model cut it
 export function useAlignedLibraryGrid(index: number | null | undefined, block: Grid | undefined): { grid?: Grid; alignment: Alignment | null; failed?: boolean } {
-  const lib = useQuery(libraryQuery(index));
-  const stored = useGrid(lib.data?.grid_url);
-  const padded = stored.data;
+  const lib = useQuery(libraryGridQuery(index));
+  const padded = lib.data?.grid;
   const pad = lib.data?.pad_px ?? 0;
-  const alignment = useMemo(() => (padded && block && pad > 0 ? alignBlock(block, padded, pad) : null), [padded, block, pad]);
-  if (!padded) return { grid: undefined, alignment: null, failed: lib.isError || stored.isError };
+  const alignment = useMemo(() => (padded && block && pad > 0 ? alignBlockCached(block, padded, pad) : null), [padded, block, pad]);
+  if (!padded) return { grid: undefined, alignment: null, failed: lib.isError };
   if (pad === 0) return { grid: padded, alignment: null };
   return { grid: alignment?.grid ?? centre(padded, pad), alignment };
 }
