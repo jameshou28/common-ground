@@ -16,10 +16,11 @@ export function useTargets() {
 const scoreQuery = (tileId: string | null) =>
   queryOptions({
     queryKey: ["score", env.modelVersion, tileId],
-    // check baked files and supabase in parallel so an unbaked click doesn't wait a full round-trip on the 404
+    // check baked files and supabase in parallel, without letting a slow cache lookup hold up a baked hit
     queryFn: async ({ signal }) => {
-      const [baked, cached] = await Promise.all([bakedScore(tileId!, signal), cachedScore(tileId!, signal)]);
-      return baked ?? cached ?? score(tileId!, signal);
+      const cached = cachedScore(tileId!, signal);
+      const baked = await bakedScore(tileId!, signal);
+      return baked ?? (await cached) ?? score(tileId!, signal);
     },
     enabled: !!tileId,
     retry: retryOnce,
