@@ -2,9 +2,8 @@
 
 import { createPortal } from "react-dom";
 import { useSyncExternalStore } from "react";
-import { useIsFetching, useQueryClient } from "@tanstack/react-query";
-import { ApiError } from "@/lib/api";
 import { env } from "@/lib/env";
+import { useLiveScoring } from "@/lib/queries";
 import { REPO_URL } from "./repo-link";
 
 export const STATUS_SLOT = "status-slot";
@@ -35,15 +34,19 @@ export function StatusBar() {
   );
 }
 
-// paused when switched off, or when the last score request could not reach the api
 function LiveScoring() {
-  const client = useQueryClient();
-  useIsFetching();
-  const down = client
-    .getQueryCache()
-    .findAll({ queryKey: ["score"] })
-    .sort((a, b) => Math.max(b.state.dataUpdatedAt, b.state.errorUpdatedAt) - Math.max(a.state.dataUpdatedAt, a.state.errorUpdatedAt))[0]?.state;
-  const unreachable = down?.status === "error" && down.error instanceof ApiError && down.error.code === "network";
-  const on = env.liveScoring && !unreachable;
-  return <span className={on ? "whitespace-nowrap text-help" : "whitespace-nowrap text-warn"}>{on ? "Live scoring on" : "Live scoring paused"}</span>;
+  const live = useLiveScoring();
+  if (live === undefined) return <span className="whitespace-nowrap">Checking live scoring…</span>;
+  return <span className={live ? "whitespace-nowrap text-help" : "whitespace-nowrap text-warn"}>{live ? "Live scoring on" : "Live scoring down"}</span>;
+}
+
+// says what still works while the scoring server is asleep or down
+export function LiveScoringNotice() {
+  if (useLiveScoring() !== false) return null;
+  return (
+    <p role="status" className="shrink-0 border-b border-line bg-raised px-3.5 py-1.5 text-xs text-text-2">
+      <b className="font-semibold text-warn">Live scoring is down.</b> The example sites, the pins on the globe and the best sites all work. Clicking
+      anywhere else won&apos;t get a score until the server is back{env.liveScoring ? ", which takes about a minute if it was asleep" : ""}.
+    </p>
+  );
 }

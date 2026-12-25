@@ -108,7 +108,7 @@ export function ExploreShell({ children }: { children: React.ReactNode }) {
     (!isLandCell(selected.center.lat, selected.center.lon) || (score.error instanceof ApiError && score.error.code === "no_terrain"));
   const blockGrid = useGrid(result?.grid_url).data;
   // the matched block lined up with this one for display, the bottom pane exists only once its grid has loaded
-  const { grid: matchedGrid, alignment } = useAlignedLibraryGrid(match?.site.index, blockGrid);
+  const { grid: matchedGrid, alignment, failed: matchFailed } = useAlignedLibraryGrid(match?.site.index, blockGrid);
   // the cell pairings move with the lined-up view
   const points = useMemo(
     () => (match ? cellPoints(match.site, alignment ? (row, col) => alignedCell(alignment, row, col) : undefined) : NO_POINTS),
@@ -323,7 +323,7 @@ export function ExploreShell({ children }: { children: React.ReactNode }) {
             <MatchedBlock
               grid={matchedGrid}
               alignment={alignment}
-              blank={water}
+              blank={water || score.isError || matchFailed}
               match={match}
               relief={world === "earth" ? relief : 1}
               moonSun={matchSun}

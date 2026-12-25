@@ -1,7 +1,7 @@
-import { queryOptions, useQueries, useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { queryOptions, useIsFetching, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo } from "react";
 import { type Alignment, alignBlock } from "./align";
-import { ApiError, cachedScore, fetchGrid, getTargets, library, score } from "./api";
+import { ApiError, bakedScore, cachedScore, fetchGrid, getTargets, library, ping, score } from "./api";
 import { env } from "./env";
 import { BLOCK_M, type Grid } from "./grid";
 
@@ -16,11 +16,37 @@ export function useTargets() {
 const scoreQuery = (tileId: string | null) =>
   queryOptions({
     queryKey: ["score", env.modelVersion, tileId],
-    // a block scored before comes from supabase without waking the api
-    queryFn: async ({ signal }) => (await cachedScore(tileId!, signal)) ?? score(tileId!, signal),
+    // a suggested place comes from the site's own files, a block scored before from supabase, neither needs the api
+    queryFn: async ({ signal }) => (await bakedScore(tileId!, signal)) ?? (await cachedScore(tileId!, signal)) ?? score(tileId!, signal),
     enabled: !!tileId,
     retry: retryOnce,
   });
+
+// can new places be scored right now, undefined until the first answer
+export function useLiveScoring(): boolean | undefined {
+  const client = useQueryClient();
+  useIsFetching(); // rerender when a score request settles
+  const awake = useQuery({
+    queryKey: ["health"],
+    queryFn: ping,
+    enabled: env.liveScoring,
+    // every 10 s until it's up; then every 10 min, so render doesn't fall asleep under an open tab
+    refetchInterval: (q) => (q.state.data ? 600_000 : 10_000),
+  }).data;
+  // once the api is back, score the open block that failed while it was away
+  useEffect(() => {
+    if (awake) void client.refetchQueries({ queryKey: ["score"], type: "active", predicate: (q) => isNetworkError(q.state.error) });
+  }, [awake, client]);
+  if (!env.liveScoring) return false;
+  // awake but the last score request still didn't get through
+  const last = client
+    .getQueryCache()
+    .findAll({ queryKey: ["score"] })
+    .sort((a, b) => Math.max(b.state.dataUpdatedAt, b.state.errorUpdatedAt) - Math.max(a.state.dataUpdatedAt, a.state.errorUpdatedAt))[0]?.state;
+  return last?.status === "error" && isNetworkError(last.error) ? false : awake;
+}
+
+const isNetworkError = (e: unknown) => e instanceof ApiError && e.code === "network";
 
 export function useScore(tileId: string | null) {
   return useQuery(scoreQuery(tileId));
@@ -39,26 +65,24 @@ const libraryQuery = (index: number | null | undefined) =>
     retry: retryOnce,
   });
 
-// the height grid of a matched moon or mars block, undefined until it has loaded
-export function useLibraryGrid(index: number | null | undefined) {
-  return useGrid(useQuery(libraryQuery(index)).data?.grid_url);
+// the height grid of a matched moon or mars block as the model cut it, undefined until it has loaded
+export function useLibraryGrid(index: number | null | undefined): { data?: Grid; isError: boolean } {
+  const lib = useQuery(libraryQuery(index));
+  const padded = useGrid(lib.data?.grid_url);
+  const pad = lib.data?.pad_px ?? 0;
+  const data = useMemo(() => (padded.data && pad > 0 ? centre(padded.data, pad) : padded.data), [padded.data, pad]);
+  return { data, isError: lib.isError || padded.isError };
 }
 
 // the matched block lined up with the clicked one for display: read with 2 km of margin, then the best turn and shift
 // of that margin. until the earth grid is in, or with an api that sends no margin, it's the block as the model cut it
-export function useAlignedLibraryGrid(index: number | null | undefined, block: Grid | undefined): { grid?: Grid; alignment: Alignment | null } {
-  const lib = useQuery(
-    queryOptions({
-      queryKey: ["library", env.modelVersion, index, "pad"],
-      queryFn: ({ signal }) => library(index!, signal, true),
-      enabled: index != null,
-      retry: retryOnce,
-    }),
-  );
-  const padded = useGrid(lib.data?.grid_url).data;
+export function useAlignedLibraryGrid(index: number | null | undefined, block: Grid | undefined): { grid?: Grid; alignment: Alignment | null; failed?: boolean } {
+  const lib = useQuery(libraryQuery(index));
+  const stored = useGrid(lib.data?.grid_url);
+  const padded = stored.data;
   const pad = lib.data?.pad_px ?? 0;
   const alignment = useMemo(() => (padded && block && pad > 0 ? alignBlock(block, padded, pad) : null), [padded, block, pad]);
-  if (!padded) return { grid: undefined, alignment: null };
+  if (!padded) return { grid: undefined, alignment: null, failed: lib.isError || stored.isError };
   if (pad === 0) return { grid: padded, alignment: null };
   return { grid: alignment?.grid ?? centre(padded, pad), alignment };
 }
@@ -79,22 +103,10 @@ function centre(g: Grid, pad: number): Grid {
   return { n: k, cellM: BLOCK_M / k, lo, hi, z };
 }
 
-export function useLibraryGrids(indexes: (number | null | undefined)[]) {
-  const blocks = useQueries({ queries: indexes.map((i) => libraryQuery(i)) });
-  return useGrids(blocks.map((b) => b.data?.grid_url));
-}
-
 export function useGrid(url: string | null | undefined) {
   return useQuery({
     queryKey: ["grid", url],
     queryFn: ({ signal }) => fetchGrid(url!, signal),
     enabled: !!url,
-  });
-}
-
-// several grids at once, a missing url stays idle
-export function useGrids(urls: (string | null | undefined)[]) {
-  return useQueries({
-    queries: urls.map((url) => ({ queryKey: ["grid", url], queryFn: ({ signal }: { signal: AbortSignal }) => fetchGrid(url!, signal), enabled: !!url })),
   });
 }

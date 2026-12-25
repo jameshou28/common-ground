@@ -9,7 +9,6 @@ export type WorldScore = Schemas["World"];
 export type Region = Schemas["Region"];
 // a matched moon or mars block from the model's library
 export type MatchSite = Schemas["Site"];
-export type LibraryBlock = Schemas["LibraryBlock"];
 export type World = "earth" | "moon" | "mars";
 
 // from get /targets, the api returns it untyped
@@ -82,6 +81,26 @@ export async function getTargets(): Promise<Target[]> {
   return (await http(`${env.apiUrl}/targets`)).json();
 }
 
+// is the api awake with its model loaded. the request itself is what wakes a sleeping render service
+export async function ping(): Promise<boolean> {
+  try {
+    const res = await fetch(`${env.apiUrl}/health`, { signal: AbortSignal.timeout(5000) });
+    return res.ok && (await res.json()).ok === true;
+  } catch {
+    return false;
+  }
+}
+
+// every location the site suggests is scored ahead of time into public/baked (api/scripts/bake_sites.py), so those open
+// with no server at all. null for any other block, or when the model changed and nobody baked again
+export async function bakedScore(tileId: string, signal?: AbortSignal): Promise<ScoreResult | null> {
+  const url = `/baked/${env.modelVersion}/${tileId.replaceAll(":", "_")}.json`;
+  const body = await fetch(url, { signal }).then((r) => (r.ok ? r.json() : null), () => null);
+  // a suggested place can be mostly water, that answer is baked too
+  if (body?.error === "no_terrain") throw new ApiError("no_terrain", "Mostly open water.");
+  return body;
+}
+
 // one block against every moon and mars region at once
 export async function score(tileId: string, signal?: AbortSignal): Promise<ScoreResult> {
   if (!env.liveScoring) throw new ApiError("paused", "Live scoring is paused.");
@@ -116,14 +135,19 @@ export async function cachedScore(tileId: string, signal?: AbortSignal): Promise
   }
 }
 
-// where a matched block's height grid is, the api reads it on first request
-// pad asks for 2 km of margin on every side so the block can be lined up; an api without it ignores the flag (pad_px stays 0)
-export async function library(index: number, signal?: AbortSignal, pad = false): Promise<LibraryBlock & { pad_px?: number }> {
-  return (await http(`${env.apiUrl}/library/${index}${pad ? "?pad=true" : ""}`, { signal })).json();
+const PAD_PX = 64; // LIBRARY_PAD_PX in api/app/main.py
+
+// where a matched block's height grid is, with 2 km of margin on every side so the block can be lined up. a block
+// someone opened before is already in the bucket (same name as in api/app/main.py), the api only reads the new ones
+export async function library(index: number, signal?: AbortSignal): Promise<{ grid_url: string; pad_px?: number }> {
+  const stored = `${env.r2Base}/grids/lib/${env.modelVersion}/${index}-pad${PAD_PX}.bin`;
+  const hit = await fetch(stored, { method: "HEAD", signal }).then((r) => r.ok, () => false);
+  if (hit) return { grid_url: stored, pad_px: PAD_PX };
+  return (await http(`${env.apiUrl}/library/${index}?pad=true`, { signal })).json();
 }
 
-// relative in local dev, absolute r2 url in production
-export const gridUrl = (url: string) => (/^https?:/.test(url) ? url : `${env.gridBase}${url}`);
+// relative in local dev, absolute r2 url in production, baked grids come from the site itself
+export const gridUrl = (url: string) => (/^(https?:|\/baked\/)/.test(url) ? url : `${env.gridBase}${url}`);
 
 export async function fetchGrid(url: string, signal?: AbortSignal): Promise<Grid> {
   return decodeGrid(await (await http(gridUrl(url), { signal })).arrayBuffer());
@@ -135,9 +159,8 @@ export function describeError(e: unknown): { title: string; body: string } {
     case "no_terrain":
       return { title: "No land in this block", body: "More than half of it is open water, so there is no terrain to score. Click somewhere on land." };
     case "paused":
-      return { title: "Live scoring is paused", body: "New places can't be scored right now. The check sites and every block scored before still open." };
     case "network":
-      return { title: "Live scoring is paused", body: "New places can't be scored right now. The check sites and every block scored before still open." };
+      return { title: "Live scoring is down", body: "This place hasn't been scored before, so it needs the scoring server. The example sites, the pins on the globe and the best sites still open." };
     case "busy":
     case "rate_limited":
       return { title: "The service is busy", body: "Too many blocks are being scored at once. Wait a few seconds and click again." };

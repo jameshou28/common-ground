@@ -2,6 +2,7 @@ import json
 import math
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -114,6 +115,18 @@ def test_api_without_model(monkeypatch):
     monkeypatch.setattr(scorer, "model", gone)
     assert client.get("/health").json()["ok"] is False
     assert client.post("/score", json=dict(tile_id="earth:g:974:-2527")).status_code == 503
+
+
+@needs_model
+def test_score_survives_a_dead_cache(monkeypatch):
+    # a paused supabase project has no dns entry, scoring has to work anyway
+    def dead(*a, **k):
+        raise httpx.ConnectError("no such host")
+    monkeypatch.setattr(store, "SUPABASE_URL", "https://gone.invalid")
+    monkeypatch.setattr(store._http, "get", dead)
+    monkeypatch.setattr(store._http, "post", dead)
+    monkeypatch.setattr(readers, "fetch_earth", fake_fetch)
+    assert client.post("/score", json=dict(tile_id="earth:g:975:-2527")).status_code == 200
 
 
 @needs_model

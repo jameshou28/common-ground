@@ -7,7 +7,7 @@ import "./globals.css";
 import { DemoDirector } from "@/components/demo/demo-director";
 import { Header } from "@/components/shell/header";
 import { Providers } from "@/components/shell/providers";
-import { StatusBar } from "@/components/shell/status-bar";
+import { LiveScoringNotice, StatusBar } from "@/components/shell/status-bar";
 
 // the site font, self-hosted by next at build time (no request to google from the browser)
 const spaceGrotesk = Space_Grotesk({ subsets: ["latin"], variable: "--font-space-grotesk", display: "swap" });
@@ -29,6 +29,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <Suspense fallback={<div className="h-11 shrink-0 border-b border-line bg-panel" />}>
             <Header />
           </Suspense>
+          <LiveScoringNotice />
           <div className="flex min-h-0 flex-1 flex-col">{children}</div>
           <StatusBar />
           {/* the recorded tour, local only (see components/demo) */}

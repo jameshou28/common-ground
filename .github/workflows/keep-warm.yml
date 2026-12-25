@@ -1,8 +1,7 @@
 name: Keep the API warm
 
-# render's free plan sleeps after 15 idle minutes and the first click then waits for a cold start (tens of seconds).
-# pinging /health every 10 minutes keeps it awake. set the repo variable API_URL (settings -> variables -> actions)
-# to the api's base url; without it the job does nothing. delete this file to turn it off.
+# backup only. render's free plan sleeps after 15 idle minutes, and github runs this schedule about 4 times a day
+# whatever the cron says, so the real pinger is an outside one
 on:
   schedule:
     - cron: "*/10 * * * *"
@@ -13,7 +12,7 @@ permissions: {}
 jobs:
   ping:
     runs-on: ubuntu-latest
-    if: vars.API_URL != ''
     steps:
+      # a cold start takes about a minute, and a failed run should show as failed
       - name: Ping /health
-        run: curl -fsS --max-time 60 "${{ vars.API_URL }}/health" || echo "api did not answer"
+        run: curl -fsS --max-time 120 --retry 2 --retry-all-errors https://spaceapps-ypoe.onrender.com/health
