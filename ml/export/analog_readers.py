@@ -1,6 +1,7 @@
 #most things here will be fetched with a s3 bucket 
 from __future__ import annotations
 
+import os
 import ssl
 import threading
 import time
@@ -128,7 +129,7 @@ def glo30_tiles(cache_path=None):
                 text = http(f"{GLO30}/tileList.txt").decode()
                 if cache_path is not None:
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = cache_path.with_suffix(".part")
+                    tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.{threading.get_ident()}.part")
                     tmp.write_text(text)
                     tmp.replace(cache_path)
             _TILES = {s.strip() for s in text.splitlines() if s.strip()}
