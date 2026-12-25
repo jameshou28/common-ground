@@ -102,11 +102,10 @@ function normalise(t: Float32Array): Float32Array {
 // normalised cross-correlation of template tn (k x k, from normalise) with the k x k window of z (n x n) at (y0, x0)
 function ncc(z: Float32Array, n: number, tn: Float32Array, k: number, y0: number, x0: number): number {
   let s = 0, s1 = 0, s2 = 0;
-  for (let r = 0; r < k; r++) {
-    const row = (y0 + r) * n + x0;
+  for (let r = 0, zRow = y0 * n + x0, tRow = 0; r < k; r++, zRow += n, tRow += k) {
     for (let c = 0; c < k; c++) {
-      const v = z[row + c];
-      s += v * tn[r * k + c];
+      const v = z[zRow + c];
+      s += v * tn[tRow + c];
       s1 += v;
       s2 += v * v;
     }
@@ -158,7 +157,7 @@ export function alignBlock(block: Grid, padded: Grid, pad: number): Alignment {
   // before and after are shape correlations, so the thresholds mean the same as before the tilt term
   if (fine.shape - before < MIN_GAIN || fine.shape < MIN_FIT) return { ...plain, before, after: before };
   return {
-    grid: crop(turnGrid(padded.z, n, best.t), n, fine.y, fine.x, k, block.cellM),
+    grid: crop(zrt, n, fine.y, fine.x, k, block.cellM),
     turn: best.t,
     dx: fine.x - pad,
     dy: fine.y - pad,
