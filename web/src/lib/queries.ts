@@ -1,5 +1,5 @@
-import { queryOptions, useIsFetching, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo } from "react";
+import { notifyManager, queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { type Alignment, alignBlock } from "./align";
 import { ApiError, bakedScore, cachedScore, fetchGrid, getTargets, library, ping, score } from "./api";
 import { env } from "./env";
@@ -25,25 +25,25 @@ const scoreQuery = (tileId: string | null) =>
 // can new places be scored right now, undefined until the first answer
 export function useLiveScoring(): boolean | undefined {
   const client = useQueryClient();
-  useIsFetching(); // rerender when a score request settles
-  const awake = useQuery({
+  // the open block's score request didn't get through, even if /health answers
+  const failed = useSyncExternalStore(
+    useCallback((cb) => client.getQueryCache().subscribe(notifyManager.batchCalls(cb)), [client]),
+    () => client.getQueryCache().findAll({ queryKey: ["score"], type: "active" }).some((q) => isNetworkError(q.state.error)),
+    () => false,
+  );
+  const { data: awake, dataUpdatedAt } = useQuery({
     queryKey: ["health"],
     queryFn: ping,
     enabled: env.liveScoring,
     // every 10 s until it's up; then every 10 min, so render doesn't fall asleep under an open tab
-    refetchInterval: (q) => (q.state.data ? 600_000 : 10_000),
-  }).data;
-  // once the api is back, score the open block that failed while it was away
+    refetchInterval: (q) => (!q.state.data ? 10_000 : failed ? 30_000 : 600_000),
+  });
+  // each time the api answers, try the open block again if it failed
   useEffect(() => {
     if (awake) void client.refetchQueries({ queryKey: ["score"], type: "active", predicate: (q) => isNetworkError(q.state.error) });
-  }, [awake, client]);
+  }, [awake, dataUpdatedAt, client]);
   if (!env.liveScoring) return false;
-  // awake but the last score request still didn't get through
-  const last = client
-    .getQueryCache()
-    .findAll({ queryKey: ["score"] })
-    .sort((a, b) => Math.max(b.state.dataUpdatedAt, b.state.errorUpdatedAt) - Math.max(a.state.dataUpdatedAt, a.state.errorUpdatedAt))[0]?.state;
-  return last?.status === "error" && isNetworkError(last.error) ? false : awake;
+  return failed ? false : awake;
 }
 
 const isNetworkError = (e: unknown) => e instanceof ApiError && e.code === "network";

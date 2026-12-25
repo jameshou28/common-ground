@@ -84,7 +84,8 @@ export async function getTargets(): Promise<Target[]> {
 // is the api awake with its model loaded. the request itself is what wakes a sleeping render service
 export async function ping(): Promise<boolean> {
   try {
-    const res = await fetch(`${env.apiUrl}/health`, { signal: AbortSignal.timeout(5000) });
+    // long enough for a phone hotspot that is still downloading the globe
+    const res = await fetch(`${env.apiUrl}/health`, { signal: AbortSignal.timeout(15_000) });
     return res.ok && (await res.json()).ok === true;
   } catch {
     return false;
