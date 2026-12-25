@@ -16,8 +16,6 @@ export type CheckSite = {
 
 export const CHECK_SITES: CheckSite[] = raw.map((s) => ({ ...s, tileId: pointTile("earth", s.lat, s.lon).id }));
 
-export const RANK_LABEL = ["", "Very bad", "Bad", "Medium", "Good", "Very good"] as const;
-
 // tile ids go in the path as they are, colons are legal there
 export function siteHref(tileId: string, m: { tab?: string; region?: string; site?: number } = {}) {
   const q = new URLSearchParams();

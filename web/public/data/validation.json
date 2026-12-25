@@ -106,6 +106,7 @@
     "spearman": 0.78,
     "rows": [
       {
+        "id": "dutch-farmland",
         "name": "Dutch farmland",
         "expected": "very bad",
         "terrain": 15,
@@ -113,6 +114,7 @@
         "overall": 5
       },
       {
+        "id": "amazon",
         "name": "Amazon rainforest",
         "expected": "very bad",
         "terrain": 7,
@@ -120,6 +122,7 @@
         "overall": 6
       },
       {
+        "id": "himalaya",
         "name": "Himalayan ridge",
         "expected": "bad",
         "terrain": 54,
@@ -127,6 +130,7 @@
         "overall": 36
       },
       {
+        "id": "utah-mdrs",
         "name": "Utah near MDRS",
         "expected": "average",
         "terrain": 39,
@@ -134,6 +138,7 @@
         "overall": 46
       },
       {
+        "id": "holuhraun",
         "name": "Holuhraun lava field",
         "expected": "good",
         "terrain": 62,
@@ -141,6 +146,7 @@
         "overall": 66
       },
       {
+        "id": "timanfaya",
         "name": "Lanzarote Timanfaya",
         "expected": "very good",
         "terrain": 77,
@@ -148,6 +154,7 @@
         "overall": 78
       },
       {
+        "id": "meteor-crater",
         "name": "Meteor Crater",
         "expected": "very good",
         "terrain": 79,
@@ -155,6 +162,7 @@
         "overall": 77
       },
       {
+        "id": "haughton",
         "name": "Haughton crater",
         "expected": "best",
         "terrain": 30,
@@ -162,6 +170,7 @@
         "overall": 37
       },
       {
+        "id": "dry-valleys",
         "name": "McMurdo Dry Valleys",
         "expected": "best",
         "terrain": 96,
