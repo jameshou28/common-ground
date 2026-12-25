@@ -45,7 +45,7 @@ def _clean(o):
     return o
 
 
-def score_tile(tile_id: str) -> tuple[dict, np.ndarray]:
+def score_tile(tile_id: str, on_block=None) -> tuple[dict, np.ndarray]:
     # raises NoTerrain for ocean or lakes, UpstreamError when a bucket read fails
     m = model()
     _, lat, lon = tile_center(tile_id)
@@ -57,10 +57,13 @@ def score_tile(tile_id: str) -> tuple[dict, np.ndarray]:
         raise UpstreamError(str(e)) from e
     except Exception as e: # rasterio, urllib, ssl
         raise UpstreamError(f"{type(e).__name__}: {e}") from e
+    block = dems["site"][SITE_BLOCK, SITE_BLOCK].astype(np.float32)
+    if on_block is not None:
+        on_block(block)
     result = runtime.score_click(m, dems, env)
     result["env"] = env
     # fetch_earth already refused blocks without site terrain
-    return _clean(result), dems["site"][SITE_BLOCK, SITE_BLOCK].astype(np.float32)
+    return _clean(result), block
 
 
 def library_block(index: int, pad_px: int = 0) -> np.ndarray:
