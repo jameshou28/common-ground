@@ -21,7 +21,11 @@ function commit(): string {
   }
 }
 
+const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
+
 const nextConfig: NextConfig = {
+  // the browser asks this site and vercel passes it on: ad blockers block requests to onrender.com
+  rewrites: async () => [{ source: "/api/:path*", destination: `${API}/:path*` }],
   env: { NEXT_PUBLIC_MODEL_VERSION: modelVersion() ?? "stub-0.1", NEXT_PUBLIC_COMMIT: commit() },
   cacheComponents: true,
   partialPrefetching: true,

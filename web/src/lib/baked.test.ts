@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import analog from "../../public/data/analog_sites.json";
 import best from "../../public/data/best_sites.json";
-import { bakedScore, gridUrl, library } from "./api";
+import { bakedScore, gridUrl, library, score } from "./api";
 import { env } from "./env";
 import { EXAMPLES, exampleTile } from "./examples";
 import { decodeGrid } from "./grid";
@@ -53,4 +53,11 @@ it("takes a stored matched block from the bucket and asks the api only for new o
   vi.stubGlobal("fetch", get);
   expect((await library(8)).grid_url).toBe("/g");
   expect(get.mock.calls[1][0]).toBe(`${env.apiUrl}/library/8?pad=true`);
+});
+
+it("reads a proxy error as the api being down, and keeps errors the api names", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("An error occurred", { status: 502 })));
+  await expect(score("earth:p:1.0000:1.0000")).rejects.toMatchObject({ code: "network" });
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "dem_read_failed" }, { status: 502 })));
+  await expect(score("earth:p:1.0000:1.0000")).rejects.toMatchObject({ code: "dem_read_failed" });
 });

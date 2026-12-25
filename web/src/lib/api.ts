@@ -60,7 +60,8 @@ async function toError(res: Response): Promise<ApiError> {
   // a named error wins over the status, no_model comes back as a 503
   if (code && KNOWN.has(code)) return new ApiError(code, message, res.status);
   if (res.status === 429) return new ApiError("rate_limited", message, 429);
-  if (res.status === 503) return new ApiError("busy", message, 503);
+  // the api names its own errors, so any other 5xx is the proxy saying the api is down, or the api crashing
+  if (res.status >= 500) return new ApiError("network", message, res.status);
   // fastapi's own validation error has no error field, so the request was malformed
   if (res.status === 422) return new ApiError("bad_tile", message, 422);
   return new ApiError("unknown", message, res.status);
