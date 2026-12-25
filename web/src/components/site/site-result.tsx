@@ -6,7 +6,6 @@ import { useEffect, useState } from "react";
 import { useExplore } from "@/components/explore/explore-context";
 import { WORLD_LABEL } from "@/components/globe/config";
 import { ApiError, describeError } from "@/lib/api";
-import { env } from "@/lib/env";
 import { bars, conditionLabel, landformOf, landformPlural } from "@/lib/regions";
 import { nameNear } from "@/lib/names";
 import { placeNear } from "@/lib/places";
@@ -105,9 +104,6 @@ export function SiteResult() {
               </Link>{" "}
               or click Earth.
             </Notice>
-          )}
-          {!env.liveScoring && !r && earth && !q.isError && (
-            <Notice title="Live scoring is paused">Right now only places scored before will open. The check sites still work.</Notice>
           )}
           {water && (
             <Notice title="Open water">

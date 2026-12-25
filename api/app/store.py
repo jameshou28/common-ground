@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import httpx
@@ -19,10 +20,15 @@ _s3 = None
 def get_result(tile_id: str, version: str) -> dict | None:
     if not SUPABASE_URL:
         return _mem.get((tile_id, version))
-    r = _http.get(f"{SUPABASE_URL}/rest/v1/scores", params={
-        "tile_id": f"eq.{tile_id}", "model_version": f"eq.{version}",
-        "select": "result"})
-    r.raise_for_status()
+    # the cache is optional: a free supabase project pauses when idle, and that must not break scoring
+    try:
+        r = _http.get(f"{SUPABASE_URL}/rest/v1/scores", params={
+            "tile_id": f"eq.{tile_id}", "model_version": f"eq.{version}",
+            "select": "result"})
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        print(f"score cache read failed: {e!r}", file=sys.stderr)
+        return _mem.get((tile_id, version))
     rows = r.json()
     return rows[0]["result"] if rows else None
 
@@ -32,9 +38,12 @@ def put_result(tile_id: str, version: str, result: dict) -> None:
         _mem[(tile_id, version)] = result
         return
     # merge-duplicates so a rescore overwrites the old row
-    _http.post(f"{SUPABASE_URL}/rest/v1/scores", headers={"Prefer": "resolution=merge-duplicates"},
-               json=dict(tile_id=tile_id, model_version=version, result=result)
-               ).raise_for_status()
+    try:
+        _http.post(f"{SUPABASE_URL}/rest/v1/scores", headers={"Prefer": "resolution=merge-duplicates"},
+                   json=dict(tile_id=tile_id, model_version=version, result=result)
+                   ).raise_for_status()
+    except httpx.HTTPError as e:
+        print(f"score cache write failed: {e!r}", file=sys.stderr)
 
 
 def _r2():

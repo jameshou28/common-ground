@@ -24,7 +24,7 @@ export function MatchedBlock({
   relief: number;
   moonSun: number | null;
   alignment?: Alignment | null;
-  // water: nothing to match, the pane stays empty
+  // water, no score, or the match's grid is unreachable: nothing to draw, the pane stays empty
   blank?: boolean;
 }) {
   if (blank) return <section aria-hidden className="relative min-h-[180px] border-t border-line bg-space motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-500 motion-safe:slide-in-from-bottom-12" />;
