@@ -147,6 +147,17 @@ export async function library(index: number, signal?: AbortSignal): Promise<{ gr
   return (await http(`${env.apiUrl}/library/${index}?pad=true`, { signal })).json();
 }
 
+// fetch a matched library grid in one R2 GET when cached (skipping the HEAD + GET round-trip), falling back to the api
+export async function fetchLibraryGrid(index: number, signal?: AbortSignal): Promise<{ grid: Grid; pad_px: number }> {
+  if (env.r2Base) {
+    const stored = `${env.r2Base}/grids/lib/${env.modelVersion}/${index}-pad${PAD_PX}.bin`;
+    const res = await fetch(stored, { signal }).catch(() => null);
+    if (res?.ok) return { grid: decodeGrid(await res.arrayBuffer()), pad_px: PAD_PX };
+  }
+  const meta = (await (await http(`${env.apiUrl}/library/${index}?pad=true`, { signal })).json()) as { grid_url: string; pad_px?: number };
+  return { grid: await fetchGrid(meta.grid_url, signal), pad_px: meta.pad_px ?? 0 };
+}
+
 // relative in local dev, absolute r2 url in production, baked grids come from the site itself
 export const gridUrl = (url: string) => (/^(https?:|\/baked\/)/.test(url) ? url : `${env.gridBase}${url}`);
 

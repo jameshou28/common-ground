@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import ssl
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 
 import numpy as np
 import rasterio
@@ -16,6 +18,7 @@ from scipy import ndimage
 import analog_runtime as rt
 
 GDAL_ENV = dict(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif,.TIF",
+                CPL_VSIL_CURL_USE_HEAD="NO", GDAL_INGESTED_BYTES_AT_OPEN="65536",
                 GDAL_HTTP_MULTIPLEX="YES", GDAL_HTTP_MULTIRANGE="YES", GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
                 GDAL_HTTP_MAX_RETRY="3", GDAL_HTTP_RETRY_DELAY="1", VSI_CACHE="TRUE", VSI_CACHE_SIZE="67108864")
 GLO30 = "https://copernicus-dem-30m.s3.amazonaws.com"
@@ -34,6 +37,7 @@ WC = {10: "tree", 20: "shrub", 30: "grass", 40: "crop", 50: "built", 60: "bare",
       80: "water", 90: "wetland", 95: "mangrove", 100: "moss"}
 WC_NAMES = ("tree", "crop", "built", "water", "snow", "bare", "sparse")
 _TILES = None
+_TILES_LOCK = threading.Lock()
 # v2.1 speed: the reads for one click run at the same time. rasterio/GDAL release the GIL while waiting on the network.
 # two pools so a window waiting on its tiles can never block the tiles themselves
 _READ_POOL = ThreadPoolExecutor(6, thread_name_prefix="read")
@@ -60,12 +64,16 @@ def http(url, body=None, timeout=60, tries=3, headers=None):
 
 # ---------------------------------------------------------------- the common local grid
 
+@lru_cache(maxsize=4)
+def _geo_crs(R: float) -> CRS:
+    return CRS.from_proj4(f"+proj=longlat +R={R} +no_defs")
+
+
 def window_lonlat(lat, lon, R, res, n_px=rt.WINDOW_PX):
     c = (np.arange(n_px) - (n_px - 1) / 2) * res
     X, Y = np.meshgrid(c, -c)            # x east, y north; row 0 is north
     aeqd = CRS.from_proj4(f"+proj=aeqd +lat_0={lat} +lon_0={lon} +R={R} +units=m +no_defs")
-    geo = CRS.from_proj4(f"+proj=longlat +R={R} +no_defs")
-    return Transformer.from_crs(aeqd, geo, always_xy=True).transform(X, Y)
+    return Transformer.from_crs(aeqd, _geo_crs(R), always_xy=True).transform(X, Y)
 
 
 def read_raster_window(href, lat, lon, R, res, max_nodata=0.02):
@@ -110,55 +118,77 @@ def glo30_tile_name(la, lo):
 def glo30_tiles(cache_path=None):
     # Names of the tiles that exist (land). Fetched once; pass cache_path to keep a local copy.
     global _TILES
-    if _TILES is None:
-        if cache_path is not None and cache_path.exists():
-            text = cache_path.read_text()
-        else:
-            text = http(f"{GLO30}/tileList.txt").decode()
-            if cache_path is not None:
-                cache_path.write_text(text)
-        _TILES = {s.strip() for s in text.splitlines() if s.strip()}
+    if _TILES is not None:
+        return _TILES
+    with _TILES_LOCK:
+        if _TILES is None:
+            if cache_path is not None and cache_path.exists():
+                text = cache_path.read_text()
+            else:
+                text = http(f"{GLO30}/tileList.txt").decode()
+                if cache_path is not None:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_path.with_suffix(".part")
+                    tmp.write_text(text)
+                    tmp.replace(cache_path)
+            _TILES = {s.strip() for s in text.splitlines() if s.strip()}
     return _TILES
 
 
-def read_glo30_window(lat, lon, res):
+def _read_glo30_part(ds, lon_sel, lat_sel, res, R):
+    dx, dy = ds.res
+    w = rasterio.windows.from_bounds(lon_sel.min() - 9 * dx, lat_sel.min() - 9 * dy,
+                                     lon_sel.max() + 9 * dx, lat_sel.max() + 9 * dy, ds.transform)
+    w = w.round_offsets().round_lengths().intersection(rasterio.windows.Window(0, 0, ds.width, ds.height))
+    native_m = dy * np.pi / 180.0 * R
+    f = max((k for k in (1, 2, 4, 8) if k * native_m <= res), default=1)   # overview level
+    shape = (max(1, int(round(w.height / f))), max(1, int(round(w.width / f))))
+    arr = ds.read(1, window=w, out_shape=shape, resampling=rasterio.enums.Resampling.average).astype(np.float64)
+    t = ds.window_transform(w)
+    sx, sy = t.a * w.width / shape[1], t.e * w.height / shape[0]          # degrees per decimated pixel
+    factor = res / (abs(sy) * np.pi / 180.0 * R)
+    if factor > 1.2:
+        arr = ndimage.gaussian_filter(arr, 0.5 * factor, mode="nearest")
+    col = (lon_sel - t.c) / sx - 0.5
+    row = (lat_sel - t.f) / sy - 0.5
+    return ndimage.map_coordinates(arr, [row, col], order=1, mode="nearest")
+
+
+def read_glo30_windows(lat, lon, scale_res: dict[str, float]) -> dict[str, np.ndarray]:
+    # Read multiple scales together, opening each touched GLO-30 COG only once across scales.
     R = rt.RADIUS_M["earth"]
-    lon_g, lat_g = window_lonlat(lat, lon, R, res)
-    lon_g = (lon_g + 180.0) % 360.0 - 180.0
-    out = np.full(lon_g.shape, np.nan)
-    lat_f, lon_f = np.floor(lat_g).astype(int), np.floor(lon_g).astype(int)
     tiles = glo30_tiles()
+    grids = {}
+    tile_jobs: dict[tuple[int, int], list[tuple[str, float, np.ndarray, np.ndarray, np.ndarray]]] = {}
+    for s, res in scale_res.items():
+        lon_g, lat_g = window_lonlat(lat, lon, R, res)
+        lon_g = (lon_g + 180.0) % 360.0 - 180.0
+        lat_f, lon_f = np.floor(lat_g).astype(int), np.floor(lon_g).astype(int)
+        grids[s] = np.full(lon_g.shape, np.nan)
+        for la, lo in sorted({(int(a), int(b)) for a, b in zip(lat_f.ravel(), lon_f.ravel())}):
+            if glo30_tile_name(la, lo) not in tiles:
+                continue
+            sel = (lat_f == la) & (lon_f == lo)
+            tile_jobs.setdefault((la, lo), []).append((s, res, sel, lon_g[sel], lat_g[sel]))
 
-    def one(la, lo):
-        # one GLO-30 tile's part of the window: (selection mask, heights), or None when the tile doesn't exist (sea)
+    def _one_tile(item):
+        (la, lo), parts = item
         name = glo30_tile_name(la, lo)
-        if name not in tiles:
-            return None
-        sel = (lat_f == la) & (lon_f == lo)
+        results = []
         with rasterio.Env(**GDAL_ENV), rasterio.open(f"/vsicurl/{GLO30}/{name}/{name}.tif") as ds:
-            dx, dy = ds.res
-            w = rasterio.windows.from_bounds(lon_g[sel].min() - 9 * dx, lat_g[sel].min() - 9 * dy,
-                                             lon_g[sel].max() + 9 * dx, lat_g[sel].max() + 9 * dy, ds.transform)
-            w = w.round_offsets().round_lengths().intersection(rasterio.windows.Window(0, 0, ds.width, ds.height))
-            native_m = dy * np.pi / 180.0 * R
-            f = max((k for k in (1, 2, 4, 8) if k * native_m <= res), default=1)   # overview level
-            shape = (max(1, int(round(w.height / f))), max(1, int(round(w.width / f))))
-            arr = ds.read(1, window=w, out_shape=shape, resampling=rasterio.enums.Resampling.average).astype(np.float64)
-            t = ds.window_transform(w)
-        sx, sy = t.a * w.width / shape[1], t.e * w.height / shape[0]          # degrees per decimated pixel
-        factor = res / (abs(sy) * np.pi / 180.0 * R)
-        if factor > 1.2:
-            arr = ndimage.gaussian_filter(arr, 0.5 * factor, mode="nearest")
-        col = (lon_g[sel] - t.c) / sx - 0.5
-        row = (lat_g[sel] - t.f) / sy - 0.5
-        return sel, ndimage.map_coordinates(arr, [row, col], order=1, mode="nearest")
+            for s, res, sel, lon_sel, lat_sel in parts:
+                results.append((s, sel, _read_glo30_part(ds, lon_sel, lat_sel, res, R)))
+        return results
 
-    # v2.1 speed: the 1-4 tiles a window touches are read at the same time
-    keys = sorted({(int(a), int(b)) for a, b in zip(lat_f.ravel(), lon_f.ravel())})
-    for got in _TILE_POOL.map(lambda k: one(*k), keys):
-        if got is not None:
-            out[got[0]] = got[1]
-    return out
+    if tile_jobs:
+        for res_list in _TILE_POOL.map(_one_tile, tile_jobs.items()):
+            for s, sel, vals in res_list:
+                grids[s][sel] = vals
+    return grids
+
+
+def read_glo30_window(lat, lon, res):
+    return read_glo30_windows(lat, lon, {"_": res})["_"]
 
 
 def flat_fraction(z):
@@ -189,7 +219,9 @@ def worldcover_shares(lat, lon, half_m=2000.0):
     a = a[a > 0]
     if a.size == 0:
         return {n: np.nan for n in WC_NAMES}
-    s = {name: float(np.mean(a == k)) for k, name in WC.items()}
+    counts = np.bincount(a, minlength=101)
+    n = float(a.size)
+    s = {name: float(counts[k]) / n for k, name in WC.items()}
     return dict(tree=s["tree"] + s["mangrove"], crop=s["crop"], built=s["built"],
                 water=s["water"] + s["wetland"], snow=s["snow"], bare=s["bare"],
                 sparse=s["shrub"] + s["grass"] + s["moss"])     # shrubland, grassland, moss and lichen
@@ -199,10 +231,11 @@ def worldcover_shares(lat, lon, half_m=2000.0):
 
 def fetch_earth(model, lat, lon, scales=None):
     # Everything score_click needs for an Earth coordinate: ({scale: padded DEM}, env dict).
-    # v2.1 speed: both elevation windows and the land cover are read at the same time (they used to go one by one)
-    futs = {s: _READ_POOL.submit(read_glo30_window, lat, lon, rt.SCALES[s]["res"]) for s in (scales or model.scales)}
+    # Elevation windows (sharing open GLO-30 COGs across scales) and land cover are read at the same time.
+    scale_res = {s: rt.SCALES[s]["res"] for s in (scales or model.scales)}
+    f_dems = _READ_POOL.submit(read_glo30_windows, lat, lon, scale_res)
     f_env = _READ_POOL.submit(worldcover_shares, lat, lon)
-    dems = {s: f.result() for s, f in futs.items()}
+    dems = f_dems.result()
     site = dems.get("site", next(iter(dems.values())))
     if np.isnan(site).mean() > 0.5 or flat_fraction(np.nan_to_num(site, nan=-1e9)) > 0.5:
         raise ValueError("no_terrain: the block is mostly ocean, lake or missing data")

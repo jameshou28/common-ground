@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy import ndimage
@@ -261,18 +263,60 @@ def block_diff(bu: np.ndarray, BV: np.ndarray) -> np.ndarray:
     return d
 
 
-def pair_inputs_many(U: np.ndarray, V: np.ndarray, bu: np.ndarray, BV: np.ndarray):
-    V = np.asarray(V, dtype=np.float64)
-    C = (U * U).sum(1)[None, :, None] + (V * V).sum(2)[:, None, :] - 2.0 * np.einsum("if,sjf->sij", U, V)
-    raw = np.empty((len(V), N_IN))
-    partner = np.empty((len(V), U.shape[0]), dtype=np.int64)
-    for s in range(len(V)):
-        _, c = linear_sum_assignment(C[s])
-        d = U - V[s][c]
-        raw[s, :N_TOK] = (d * d).mean(axis=0)
-        partner[s] = c
+_LSAP_WORKERS = min(6, os.cpu_count() or 1)
+_LSAP_POOL = ThreadPoolExecutor(_LSAP_WORKERS, thread_name_prefix="lsap") if _LSAP_WORKERS > 1 else None
+
+
+def pair_inputs_many(U: np.ndarray, V: np.ndarray, bu: np.ndarray, BV: np.ndarray, v_norm2: np.ndarray | None = None):
+    n = len(V)
+    u2 = (U * U).sum(1)[None, :, None]
+    raw = np.empty((n, N_IN))
+    partner = np.empty((n, U.shape[0]), dtype=np.int64)
+
+    def _solve(start: int, stop: int):
+        Vc = np.asarray(V[start:stop], dtype=np.float64)
+        v2c = (Vc * Vc).sum(2)[:, None, :] if v_norm2 is None else v_norm2[start:stop, None, :]
+        Cc = u2 + v2c - 2.0 * (U @ Vc.transpose(0, 2, 1))
+        for k in range(stop - start):
+            s = start + k
+            _, c = linear_sum_assignment(Cc[k])
+            d = U - Vc[k][c]
+            raw[s, :N_TOK] = (d * d).mean(axis=0)
+            partner[s] = c
+
+    if _LSAP_POOL is not None and n >= 16:
+        step = max(16, (n + _LSAP_WORKERS - 1) // _LSAP_WORKERS)
+        futs = [_LSAP_POOL.submit(_solve, i, min(i + step, n)) for i in range(0, n, step)]
+        for f in futs:
+            f.result()
+    else:
+        _solve(0, n)
     raw[:, N_TOK:] = block_diff(bu, BV)
     return raw, raw[:, :N_TOK].sum(1), partner
+
+
+def _pair_inputs_cached(model: "Model", scale: str, tok: np.ndarray, blk: np.ndarray,
+                        indices: np.ndarray, pair_cache: dict | None):
+    P = model.S[scale]
+    if pair_cache is None:
+        return pair_inputs_many(tok, P["tokens"][indices], blk, P["block"][indices], v_norm2=P["tokens_norm2"][indices])
+    sc = pair_cache.setdefault(scale, {})
+    missing = list(dict.fromkeys(int(j) for j in indices if int(j) not in sc))
+    if missing:
+        idx_m = np.array(missing, dtype=np.intp)
+        raw_m, W_m, part_m = pair_inputs_many(tok, P["tokens"][idx_m], blk, P["block"][idx_m], v_norm2=P["tokens_norm2"][idx_m])
+        for k, j in enumerate(missing):
+            sc[j] = (raw_m[k], float(W_m[k]), part_m[k])
+    n = len(indices)
+    raw = np.empty((n, N_IN))
+    W = np.empty(n)
+    partner = np.empty((n, tok.shape[0]), dtype=np.int64)
+    for k, j in enumerate(indices):
+        r_j, w_j, p_j = sc[int(j)]
+        raw[k] = r_j
+        W[k] = w_j
+        partner[k] = p_j
+    return raw, W, partner
 
 
 #  the trained model
@@ -287,11 +331,13 @@ class Model:
         self.S = {}
         for s in self.scales:
             g = lambda k, s=s: z[f"{s}__{k}"]
+            lib_tokens = g("lib_tokens")
             self.S[s] = dict(
                 scale=g("scaler_scale"), pca_mean=g("pca_mean"), pca_comp=g("pca_components"),
                 pct_table=g("pct_table"), curve=g("curve_vals"), bias=float(g("bias")),
                 ens_curve=g("ens_curve_vals"), ens_bias=g("ens_bias"),
-                tokens=g("lib_tokens"),                       # (N, 64, N_TOK) scaled, float16 on disk
+                tokens=lib_tokens,                            # (N, 64, N_TOK) scaled, float16 on disk
+                tokens_norm2=(lib_tokens.astype(np.float64) ** 2).sum(2),
                 block=g("lib_block").astype(np.float64), sketch=g("lib_sketch").astype(np.float64),
                 earth_sketch=g("earth_sketch"), ood_threshold=float(g("ood_threshold")),
                 weight=float(g("combo_weight")),
@@ -452,18 +498,21 @@ def top_k_for(model: Model, n_members: int) -> int:
 
 def embed(model: Model, dems: dict, radius_m: float) -> dict:
     # {scale: padded DEM} -> {scale: (scaled tokens, block features, sketch)}.
-    out = {}
-    for s in model.scales:
-        if dems.get(s) is None:
-            continue
+    present = [s for s in model.scales if dems.get(s) is not None]
+    if not present:
+        raise ValueError("no DEM given")
+
+    def _one(s: str):
         P = model.S[s]
         tok_raw, blk = compute_features(dems[s], radius_m, s)
         blk = blk * P["block_mask"]                 # block features that failed the planet check are switched off
         tok = tok_raw / P["scale"]
-        out[s] = (tok, blk, (sketch_raw(tok) - P["pca_mean"]) @ P["pca_comp"].T)
-    if not out:
-        raise ValueError("no DEM given")
-    return out
+        return tok, blk, (sketch_raw(tok) - P["pca_mean"]) @ P["pca_comp"].T
+
+    if _LSAP_POOL is not None and len(present) > 1:
+        futs = {s: _LSAP_POOL.submit(_one, s) for s in present}
+        return {s: f.result() for s, f in futs.items()}
+    return {s: _one(s) for s in present}
 
 
 def to_z(table: np.ndarray, raw: np.ndarray) -> np.ndarray:
@@ -473,8 +522,14 @@ def to_z(table: np.ndarray, raw: np.ndarray) -> np.ndarray:
 
 
 def curves_at(curve_vals: np.ndarray, Z: np.ndarray) -> np.ndarray:
-    # Curve values (n, F) for percentiles Z (n, F); curves are tabulated on GRID.
-    return np.stack([np.interp(Z[:, k], GRID, curve_vals[k]) for k in range(Z.shape[1])], axis=1)
+    # Curve values (n, F) for percentiles Z (n, F); curves are tabulated on uniform GRID [0, 1].
+    n_grid = len(GRID) - 1
+    pos = np.clip(Z, 0.0, 1.0) * n_grid
+    idx = np.minimum(pos.astype(np.intp), n_grid - 1)
+    frac = pos - idx
+    cols = np.arange(Z.shape[1])
+    y0 = curve_vals[cols, idx]
+    return y0 + frac * (curve_vals[cols, idx + 1] - y0)
 
 
 def pair_logit(model: Model, scale: str, raw: np.ndarray, ensemble: bool = False):
@@ -566,7 +621,8 @@ def _scale_parts(model: "Model", per: dict, calib_of) -> tuple[np.ndarray, float
     return items, comm
 
 
-def landform_aggregates(model: Model, emb: dict, ids, exclude: np.ndarray | None = None) -> dict:
+def landform_aggregates(model: Model, emb: dict, ids, exclude: np.ndarray | None = None,
+                        pair_cache: dict | None = None) -> dict:
     # {landform id: {scale: dict(aggregate, top)}}: mean of the top LF_K weighted pair logits over the landform's blocks
     out = {}
     for i in ids:
@@ -579,7 +635,7 @@ def landform_aggregates(model: Model, emb: dict, ids, exclude: np.ndarray | None
         for s, (tok, blk, sk) in emb.items():
             P = model.S[s]
             sh = memt[np.argsort(((P["sketch"][memt] - sk) ** 2).sum(1))[:LF_SHORT]]
-            raw_t, _, _ = pair_inputs_many(tok, P["tokens"][sh], blk, P["block"][sh])
+            raw_t, _, _ = _pair_inputs_cached(model, s, tok, blk, sh, pair_cache)
             lg_t, c_t = pair_logit(model, s, raw_t)
             lw_t = model.weight_lambda * P["logw"][sh]
             lg_t = lg_t + lw_t
@@ -623,7 +679,8 @@ def landform_score(model: Model, i: int, per: dict, head: dict | None = None) ->
 
 
 def region_scores(model: Model, emb: dict, world: str, exclude: np.ndarray | None = None,
-                  n_best: int = 5, with_cells: bool = False, landforms: bool = False, head: dict | None = None):
+                  n_best: int = 5, with_cells: bool = False, landforms: bool = False, head: dict | None = None,
+                  pair_cache: dict | None = None):
     # head (v3.0, from terrain_head): the region score becomes 100 x expit(terrain head + alpha x match_z); without it
     # this is the v2 score (similarity x Earth factor), which the notebook still uses for the raw region logits
     out = []
@@ -640,7 +697,7 @@ def region_scores(model: Model, emb: dict, world: str, exclude: np.ndarray | Non
         for s, (tok, blk, sk) in emb.items():
             P = model.S[s]
             short = mem[np.argsort(((P["sketch"][mem] - sk) ** 2).sum(1))[:model.shortlist]]
-            raw, W, partner = pair_inputs_many(tok, P["tokens"][short], blk, P["block"][short])
+            raw, W, partner = _pair_inputs_cached(model, s, tok, blk, short, pair_cache)
             lg, contrib = pair_logit(model, s, raw)
             lw = model.weight_lambda * P["logw"][short]
             lg = lg + lw                                            # v2.0: matches against common terrain count less
@@ -666,7 +723,7 @@ def region_scores(model: Model, emb: dict, world: str, exclude: np.ndarray | Non
                 continue
             tok, blk, _ = emb[s]
             P = model.S[s]
-            raw_o, _, _ = pair_inputs_many(tok, P["tokens"][c0["short"][top]], blk, P["block"][c0["short"][top]])
+            raw_o, _, _ = _pair_inputs_cached(model, s, tok, blk, c0["short"][top], pair_cache)
             lg_o, others_c[s] = pair_logit(model, s, raw_o)
             others_w[s] = model.weight_lambda * P["logw"][c0["short"][top]]
             others[s] = lg_o + others_w[s]
@@ -732,7 +789,7 @@ def region_scores(model: Model, emb: dict, world: str, exclude: np.ndarray | Non
             region_bd["kind"] = "head"
         lf, lf_all = None, []
         if landforms and model.lf_keys:
-            for i, per in landform_aggregates(model, emb, np.flatnonzero(model.lf_region == r), exclude).items():
+            for i, per in landform_aggregates(model, emb, np.flatnonzero(model.lf_region == r), exclude, pair_cache=pair_cache).items():
                 d = landform_score(model, i, per, head)
                 lead_ = "site" if "site" in per else next(iter(per))
                 d.update(tag=str(model.lf_tag[i]), label=model.lf_label[i], validated=bool(model.lf_valid[i]),
@@ -800,8 +857,28 @@ def score_click(model: Model, dems: dict, env: dict, worlds=WORLDS, n_best: int 
     head = terrain_head(model, emb)
     if head is not None:
         out["terrain_head"] = dict(score=float(100.0 * expit(head["T"])), logit=float(head["T"]))   # before any region match
+    pair_cache: dict = {}
+    # Pre-solve all region and landform shortlist pairs in one batch per scale so BLAS and thread-pool dispatch happen once.
+    w_set = set(worlds)
+    for s, (tok, blk, sk) in emb.items():
+        P = model.S[s]
+        needed: list[np.ndarray] = []
+        for r in range(len(model.region_keys)):
+            if model.region_world[r] not in w_set:
+                continue
+            mem = model.members[r]
+            if len(mem) >= 4:
+                needed.append(mem[np.argsort(((P["sketch"][mem] - sk) ** 2).sum(1))[:model.shortlist]])
+        for i in range(len(model.lf_keys)):
+            if model.region_world[model.lf_region[i]] not in w_set:
+                continue
+            memt = model.lf_members[i]
+            if len(memt) >= LF_K:
+                needed.append(memt[np.argsort(((P["sketch"][memt] - sk) ** 2).sum(1))[:LF_SHORT]])
+        if needed:
+            _pair_inputs_cached(model, s, tok, blk, np.unique(np.concatenate(needed)), pair_cache)
     for w in worlds:
-        regs = region_scores(model, emb, w, n_best=n_best, with_cells=True, landforms=True, head=head)
+        regs = region_scores(model, emb, w, n_best=n_best, with_cells=True, landforms=True, head=head, pair_cache=pair_cache)
         for reg in regs:
             # geometric mean: both terrain and surface have to be good, without squashing two good scores into a low one
             reg["overall"] = overall_of(model, reg["score"], surface)

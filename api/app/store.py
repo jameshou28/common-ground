@@ -1,5 +1,7 @@
 import os
 import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import httpx
@@ -12,14 +14,45 @@ R2_BUCKET = os.environ.get("R2_BUCKET", "")
 R2_PUBLIC_BASE = os.environ.get("R2_PUBLIC_BASE", "").rstrip("/")
 LOCAL_GRIDS = Path(__file__).resolve().parents[1] / "cache" / "grids"
 
-_mem: dict[tuple, dict] = {}
+_MEM_MAX = 256
+_GRID_MAX = 1024
+_mem: OrderedDict[tuple, dict] = OrderedDict()
+_known_grids: OrderedDict[str, None] = OrderedDict()
+_lock = threading.Lock()
 _http = httpx.Client(timeout=10, headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"})
 _s3 = None
 
 
+def _mem_get(key: tuple) -> dict | None:
+    with _lock:
+        val = _mem.get(key)
+        if val is not None:
+            _mem.move_to_end(key)
+        return val
+
+
+def _mem_put(key: tuple, val: dict) -> None:
+    with _lock:
+        _mem[key] = val
+        _mem.move_to_end(key)
+        while len(_mem) > _MEM_MAX:
+            _mem.popitem(last=False)
+
+
+def _grid_remember(name: str) -> None:
+    with _lock:
+        _known_grids[name] = None
+        _known_grids.move_to_end(name)
+        while len(_known_grids) > _GRID_MAX:
+            _known_grids.popitem(last=False)
+
+
 def get_result(tile_id: str, version: str) -> dict | None:
+    key = (tile_id, version)
+    if (hit := _mem_get(key)) is not None:
+        return hit
     if not SUPABASE_URL:
-        return _mem.get((tile_id, version))
+        return None
     # the cache is optional: a free supabase project pauses when idle, and that must not break scoring
     try:
         r = _http.get(f"{SUPABASE_URL}/rest/v1/scores", params={
@@ -28,14 +61,18 @@ def get_result(tile_id: str, version: str) -> dict | None:
         r.raise_for_status()
     except httpx.HTTPError as e:
         print(f"score cache read failed: {e!r}", file=sys.stderr)
-        return _mem.get((tile_id, version))
+        return None
     rows = r.json()
-    return rows[0]["result"] if rows else None
+    if not rows:
+        return None
+    res = rows[0]["result"]
+    _mem_put(key, res)
+    return res
 
 
 def put_result(tile_id: str, version: str, result: dict) -> None:
+    _mem_put((tile_id, version), result)
     if not SUPABASE_URL:
-        _mem[(tile_id, version)] = result
         return
     # merge-duplicates so a rescore overwrites the old row
     try:
@@ -61,10 +98,15 @@ def grid_url(name: str) -> str | None:
     key = f"grids/{name}.bin"
     if not R2_ENDPOINT:
         return f"/{key}" if (LOCAL_GRIDS / f"{name}.bin").exists() else None
+    with _lock:
+        if name in _known_grids:
+            _known_grids.move_to_end(name)
+            return f"{R2_PUBLIC_BASE}/{key}"
     try:
         _r2().head_object(Bucket=R2_BUCKET, Key=key)
     except _r2().exceptions.ClientError:
         return None
+    _grid_remember(name)
     return f"{R2_PUBLIC_BASE}/{key}"
 
 
@@ -78,4 +120,5 @@ def put_grid(name: str, data: bytes) -> str:
         return f"/{key}"
     _r2().put_object(Bucket=R2_BUCKET, Key=key, Body=data, ContentType="application/octet-stream",
                    CacheControl="public, max-age=31536000, immutable")
+    _grid_remember(name)
     return f"{R2_PUBLIC_BASE}/{key}"
